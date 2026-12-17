@@ -92,7 +92,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
 
     private static final String HTTP2_SETTINGS_HEADER = "HTTP2-Settings";
 
-    private static final HeaderSink HEADER_SINK = new HeaderSink();
+    protected static final HeaderSink HEADER_SINK = new HeaderSink();
 
     protected final String connectionId;
 
@@ -1431,7 +1431,10 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     @Override
     public void receivedEndOfStream(int streamId) throws ConnectionException {
         Stream stream = getStream(streamId, connectionState.get().isNewStreamAllowed());
-        if (stream != null) {
+        // A stream that has already been reset (e.g. because its headers
+        // failed validation before the header block was complete) has been
+        // recycled and must be ignored.
+        if (stream != null && stream.isActive()) {
             stream.receivedEndOfStream();
             if (!stream.isActive()) {
                 decrementActiveRemoteStreamCount(stream);
