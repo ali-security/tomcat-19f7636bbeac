@@ -97,13 +97,25 @@ public class TestHttp2MadeYouReset extends Http2TestBase {
     public void testPriorityInvalidLength() throws Exception {
         http2Connect();
 
+        // Ensure the connection flow control window does not limit the number
+        // of responses that can be received
+        sendWindowUpdate(0, 1 << 30);
+
         // A PRIORITY frame with a length other than 5 is a stream error. Wait
         // for each reset before sending the next request so that every invalid
         // frame is reported individually.
+        // The invalid frame is only sent once the response is complete. A
+        // stream reset by the server is recycled immediately so a reset that
+        // races the processing of the request is fatal to the connection
+        // irrespective of the overhead protection.
         for (int i = 0; i < STREAM_COUNT; i++) {
             int streamId = FIRST_STREAM_ID + 2 * i;
             try {
-                writeRequest(streamId, buildPriority(streamId, 0, 4));
+                sendSimpleGetRequest(streamId);
+                if (readUntilEndOfStreamOrGoaway(streamId)) {
+                    return;
+                }
+                writeFrames(buildPriority(streamId, 0, 4));
             } catch (IOException ioe) {
                 // The server closed the connection before the client finished
                 // sending the frames. This is expected.
@@ -137,8 +149,14 @@ public class TestHttp2MadeYouReset extends Http2TestBase {
                 readUntilEndOfStream(streamId);
                 streamId += 2;
             }
-            // ... and one that the server resets
-            writeRequest(streamId, buildWindowUpdate(streamId, 0));
+            // ... and one that the server resets. The invalid frame is only
+            // sent once the response is complete. A stream reset by the server
+            // is recycled immediately so a reset that races the processing of
+            // the request is fatal to the connection irrespective of the
+            // overhead protection.
+            sendSimpleGetRequest(streamId);
+            readUntilEndOfStream(streamId);
+            writeFrames(buildWindowUpdate(streamId, 0));
             Assert.assertFalse("Connection closed after an occasional stream error",
                     readUntilResetOrGoaway(streamId));
             streamId += 2;
@@ -181,20 +199,41 @@ public class TestHttp2MadeYouReset extends Http2TestBase {
     }
 
 
-    /*
-     * Sends a simple GET request for the given stream followed, in the same
-     * write, by the given frame.
-     */
-    private void writeRequest(int streamId, byte[] resetTrigger) throws IOException {
-        byte[] frameHeader = new byte[9];
-        ByteBuffer headersPayload = ByteBuffer.allocate(128);
-        buildSimpleGetRequest(frameHeader, headersPayload, null, streamId);
-        ByteArrayOutputStream request = new ByteArrayOutputStream();
-        request.write(frameHeader);
-        request.write(headersPayload.array(), headersPayload.arrayOffset(), headersPayload.limit());
-        request.write(resetTrigger);
-        os.write(request.toByteArray());
+    private void writeFrames(byte[] frames) throws IOException {
+        os.write(frames);
         os.flush();
+    }
+
+
+    /*
+     * Reads frames until either the response for the given stream is complete
+     * (returns false) or the server closes the connection for excessive
+     * overhead (returns true).
+     */
+    private boolean readUntilEndOfStreamOrGoaway(int streamId) throws Exception {
+        String endOfStream = "\n" + streamId + "-EndOfStream\n";
+        for (int i = 0; i < 100; i++) {
+            output.clearTrace();
+            try {
+                parser.readFrame(true);
+            } catch (IOException ioe) {
+                // The server closed the connection. Check for a GOAWAY.
+                validateConnectionClosedForOverhead();
+                return true;
+            }
+            String trace = output.getTrace();
+            if (trace.startsWith(GOAWAY_PREFIX)) {
+                validateGoaway(trace);
+                return true;
+            }
+            if (("\n" + trace).contains(endOfStream)) {
+                output.clearTrace();
+                return false;
+            }
+        }
+
+        Assert.fail("No response received for stream [" + streamId + "]");
+        return false;
     }
 
 
